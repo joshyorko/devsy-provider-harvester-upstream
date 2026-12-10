@@ -41,28 +41,8 @@ func validateSSHOptions(c config) error {
 	if strings.TrimSpace(runtimeCommand(c)) == "" || strings.ContainsRune(runtimeCommand(c), 0) || strings.HasPrefix(runtimeCommand(c), "-") {
 		return errors.New("HARVESTER_CONTAINER_COMMAND must name a guest executable, not command-line options")
 	}
-	flags, err := splitSSHFlags(c.SSHFlags)
-	if err != nil {
+	if err := validateSSHIdentityFlags(c.SSHFlags, c.SSHMode == "managed"); err != nil {
 		return err
-	}
-	for i, arg := range flags {
-		if strings.HasPrefix(arg, "-i") || strings.EqualFold(arg, "IdentityFile") || strings.HasPrefix(strings.ToLower(arg), "identityfile=") {
-			if c.SSHMode == "managed" {
-				return errors.New("managed SSH selects its own identity; clear -i/IdentityFile from HARVESTER_SSH_FLAGS")
-			}
-			path := strings.TrimPrefix(arg, "-i")
-			if arg == "-i" || strings.EqualFold(arg, "IdentityFile") {
-				if i+1 >= len(flags) {
-					return errors.New("HARVESTER_SSH_FLAGS identity option requires a path")
-				}
-				path = flags[i+1]
-			} else if strings.Contains(arg, "=") {
-				_, path, _ = strings.Cut(arg, "=")
-			}
-			if _, err := os.Stat(path); err != nil {
-				return errors.New("SSH identity file is not accessible; check HARVESTER_SSH_FLAGS on this client")
-			}
-		}
 	}
 	if c.SSHKeyPath != "" {
 		if c.SSHMode == "managed" {
@@ -73,6 +53,70 @@ func validateSSHOptions(c config) error {
 		}
 	}
 	return nil
+}
+
+func validateSSHIdentityFlags(input string, managed bool) error {
+	flags, err := splitSSHFlags(input)
+	if err != nil {
+		return err
+	}
+	for i := 0; i < len(flags); i++ {
+		arg := flags[i]
+		var path string
+		switch {
+		case arg == "-i", arg == "-o":
+			if i+1 == len(flags) {
+				return errors.New("HARVESTER_SSH_FLAGS option requires an argument")
+			}
+			i++
+			if arg == "-i" {
+				path = flags[i]
+			} else {
+				path = sshIdentityOption(flags[i])
+				if path == "" && !isSSHIdentityOption(flags[i]) {
+					continue
+				}
+			}
+		case strings.HasPrefix(arg, "-i"):
+			path = arg[2:]
+		case strings.HasPrefix(arg, "-o") && isSSHIdentityOption(arg[2:]):
+			path = sshIdentityOption(arg[2:])
+		default:
+			continue
+		}
+		if managed {
+			return errors.New("managed SSH selects its own identity; clear -i/IdentityFile from HARVESTER_SSH_FLAGS")
+		}
+		if _, err := os.Stat(path); err != nil {
+			return errors.New("SSH identity file is not accessible; check HARVESTER_SSH_FLAGS on this client")
+		}
+	}
+	return nil
+}
+
+func splitSSHOption(option string) (name, value string) {
+	option = strings.TrimSpace(option)
+	i := strings.IndexAny(option, "= \t")
+	if i < 0 {
+		return option, ""
+	}
+	return option[:i], strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(option[i:]), "="))
+}
+
+func isSSHIdentityOption(option string) bool {
+	name, _ := splitSSHOption(option)
+	return strings.EqualFold(name, "IdentityFile")
+}
+
+func sshIdentityOption(option string) string {
+	name, path := splitSSHOption(option)
+	if !strings.EqualFold(name, "IdentityFile") {
+		return ""
+	}
+	if len(path) >= 2 && path[0] == '"' && path[len(path)-1] == '"' {
+		return path[1 : len(path)-1]
+	}
+	return path
 }
 
 func initializeCloudInit(c config) error {
@@ -132,27 +176,42 @@ func managedStateRoot(c config) (string, error) {
 		}
 		root = filepath.Join(home, ".ssh", "devsy-harvester")
 	}
+	root = filepath.Clean(root)
+	if info, err := os.Lstat(root); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		return "", errors.New("managed SSH directory must not be a symlink")
+	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
 	canonical, err := canonicalStatePath(root)
 	if err != nil {
 		return "", err
 	}
+	if err := managedStateOutsideExports(canonical); err != nil {
+		return "", err
+	}
+	return canonical, nil
+}
+
+func managedStateOutsideExports(path string) error {
 	for _, variable := range []string{"PROVIDER_FOLDER", "MACHINE_FOLDER", "WORKSPACE_FOLDER"} {
 		if value := os.Getenv(variable); value != "" {
 			dir, err := canonicalStatePath(value)
 			if err != nil {
-				return "", err
+				return err
 			}
-			rel, err := filepath.Rel(dir, canonical)
-			if err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-				return "", errors.New("managed SSH credentials must be outside exported provider, machine and workspace directories")
+			rel, err := filepath.Rel(dir, path)
+			if err != nil {
+				if !strings.EqualFold(filepath.VolumeName(dir), filepath.VolumeName(path)) {
+					continue // Different Windows volumes cannot contain one another.
+				}
+				return err
+			}
+			if rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				return errors.New("managed SSH credentials must be outside exported provider, machine and workspace directories")
 			}
 		}
 	}
-	// Validate the requested directory itself rather than accepting a symlink alias.
-	if info, err := os.Lstat(root); err == nil && info.Mode()&os.ModeSymlink != 0 {
-		return "", errors.New("managed SSH directory must not be a symlink")
-	}
-	return canonical, nil
+	return nil
 }
 
 func managedNamespaceUID(ctx context.Context, c config) (string, error) {
@@ -169,7 +228,7 @@ func managedNamespaceUID(ctx context.Context, c config) (string, error) {
 
 func managedLocation(ctx context.Context, c *config) error {
 	if c.ManagedSlot != "" {
-		return nil
+		return validateManagedSlotDirectory(c.ManagedSSHDir, c.ManagedSlot)
 	}
 	uid, err := managedNamespaceUID(ctx, *c)
 	if err != nil {
@@ -180,8 +239,29 @@ func managedLocation(ctx context.Context, c *config) error {
 		return err
 	}
 	sum := sha256.Sum256([]byte(uid + "\x00" + c.VMName))
-	c.ManagedSSHDir, c.ManagedSlot = root, hex.EncodeToString(sum[:])
+	slot := hex.EncodeToString(sum[:])
+	if err := validateManagedSlotDirectory(root, slot); err != nil {
+		return err
+	}
+	c.ManagedSSHDir, c.ManagedSlot = root, slot
 	return nil
+}
+
+func validateManagedSlotDirectory(root, slot string) error {
+	if !managedSlotPattern.MatchString(slot) {
+		return errors.New("invalid managed SSH state slot")
+	}
+	dir := filepath.Join(root, slot)
+	if info, err := os.Lstat(dir); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		return errors.New("managed SSH directory must not be a symlink")
+	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	canonical, err := canonicalStatePath(dir)
+	if err != nil {
+		return err
+	}
+	return managedStateOutsideExports(canonical)
 }
 
 func managedOperation(ctx context.Context, c *config) (func(), error) {
@@ -289,6 +369,9 @@ func sshConnection(ctx context.Context, c config) (config, string, error) {
 		alias, err := sshHostKeyAlias(ctx, c)
 		return c, alias, err
 	}
+	if err := validateSSHIdentityFlags(c.SSHFlags, true); err != nil {
+		return c, "", err
+	}
 	out, err := kubectlInputContext(ctx, c, nil, "get", "virtualmachine", c.VMName, "-n", c.Namespace, "-o", "json")
 	if err != nil {
 		return c, "", fmt.Errorf("resolve managed VM identity for SSH: %w", err)
@@ -335,6 +418,9 @@ func validateManagedRootDisk(ctx context.Context, c config, vm metadata, volumes
 	}
 	if disk == nil {
 		return errors.New("managed VM's original rootdisk is missing")
+	}
+	if disk.DeletionTimestamp != "" {
+		return errors.New("managed VM's original rootdisk is terminating")
 	}
 	if err := validateManagedBinding(c, *disk, false); err != nil {
 		return err
