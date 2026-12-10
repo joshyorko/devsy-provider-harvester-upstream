@@ -22,32 +22,41 @@ import (
 
 type managedIdentity struct{ KeyPath, PublicKey, Fingerprint string }
 
+const missingManagedIdentity = "managed SSH identity is missing; recover the original client key before reconnecting"
+
 var managedSlotPattern = regexp.MustCompile(`^[a-z0-9-]{1,64}$`)
 
 func splitSSHFlags(input string) ([]string, error) {
 	var result []string
 	var word strings.Builder
 	var quote rune
-	started := false
-	for _, r := range input {
+	started, canQuote := false, true
+	runes := []rune(input)
+	for i := 0; i < len(runes); i++ {
+		r := runes[i]
 		switch {
 		case quote != 0:
 			if r == quote {
-				quote = 0
+				if quote == '"' && i+1 < len(runes) && runes[i+1] == quote {
+					word.WriteRune(quote)
+					i++
+				} else {
+					quote = 0
+				}
 			} else {
 				word.WriteRune(r)
 			}
-		case r == '\'' || r == '"':
-			quote, started = r, true
+		case (r == '\'' || r == '"') && canQuote:
+			quote, started, canQuote = r, true, false
 		case unicode.IsSpace(r):
 			if started {
 				result = append(result, word.String())
 				word.Reset()
-				started = false
+				started, canQuote = false, true
 			}
 		default:
 			word.WriteRune(r)
-			started = true
+			started, canQuote = true, r == '=' || word.String() == "-i" || word.String() == "-o"
 		}
 	}
 	if quote != 0 {
@@ -69,7 +78,7 @@ func managedIdentityAt(root, slot string, create bool) (managedIdentity, error) 
 	dir := filepath.Join(root, slot)
 	if !create {
 		if _, err := os.Lstat(dir); err != nil {
-			return managedIdentity{}, errors.New("managed SSH identity is missing; recover the original client key before reconnecting")
+			return managedIdentity{}, errors.New(missingManagedIdentity)
 		}
 	}
 	if err := secureManagedDirectory(dir); err != nil {
@@ -78,7 +87,7 @@ func managedIdentityAt(root, slot string, create bool) (managedIdentity, error) 
 	path := filepath.Join(dir, "id_rsa")
 	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
 		if !create {
-			return managedIdentity{}, errors.New("managed SSH identity is missing; recover the original client key before reconnecting")
+			return managedIdentity{}, errors.New(missingManagedIdentity)
 		}
 		key, err := rsa.GenerateKey(rand.Reader, 2048)
 		if err != nil {
@@ -154,6 +163,9 @@ func checkManagedFile(path string) error {
 }
 
 func lockManagedSlot(ctx context.Context, root, slot string) (func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if !managedSlotPattern.MatchString(slot) {
 		return nil, errors.New("invalid managed SSH lock slot")
 	}
@@ -181,7 +193,12 @@ func lockManagedSlot(ctx context.Context, root, slot string) (func(), error) {
 			return nil, err
 		}
 		if locked {
-			return func() { releaseManagedLock(file); _ = file.Close() }, nil
+			unlock := func() { releaseManagedLock(file); _ = file.Close() }
+			if err := ctx.Err(); err != nil {
+				unlock()
+				return nil, err
+			}
+			return unlock, nil
 		}
 		select {
 		case <-ctx.Done():
