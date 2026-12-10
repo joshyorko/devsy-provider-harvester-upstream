@@ -490,3 +490,74 @@ func TestManagedReconnectRequiresTheResolvedAgentRuntimeCommand(t *testing.T) {
 		t.Fatalf("saved execution command could not reconnect without creation inputs: %s %v", stderr, err)
 	}
 }
+
+func TestReviewManagedSlotOutsideExports(t *testing.T) {
+	lifecycleFixture(t)
+	root := filepath.Join(t.TempDir(), "keys")
+	cfg := config{Namespace: "default", VMName: "fixture", ManagedSSHDir: root}
+	first := cfg
+	if err := managedLocation(context.Background(), &first); err != nil {
+		t.Fatal(err)
+	}
+	for _, leaf := range []string{first.ManagedSlot, "unrelated-sibling"} {
+		t.Run(leaf, func(t *testing.T) {
+			t.Setenv("WORKSPACE_FOLDER", filepath.Join(root, leaf))
+			c := cfg
+			err := managedLocation(context.Background(), &c)
+			if (err != nil) != (leaf == first.ManagedSlot) {
+				t.Fatalf("unexpected exported-slot result: %v", err)
+			}
+		})
+	}
+}
+
+func TestReviewManagedStateRootRejectsSymlinkWithSeparator(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "real")
+	if err := os.Mkdir(target, 0700); err != nil {
+		t.Fatal(err)
+	}
+	alias := filepath.Join(dir, "alias")
+	if err := os.Symlink(target, alias); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	_, err := managedStateRoot(config{ManagedSSHDir: alias + string(os.PathSeparator)})
+	if err == nil || !strings.Contains(err.Error(), "symlink") {
+		t.Fatalf("symlink root was not rejected: %v", err)
+	}
+}
+
+func TestReviewManagedReconnectRejectsTerminatingDisk(t *testing.T) {
+	exe, _, vmFile := managedFixture(t)
+	_, stderr, err := runLifecycleFixture(t, exe, "create")
+	if err != nil {
+		t.Fatalf("create: %s %v", stderr, err)
+	}
+	data, err := os.ReadFile(vmFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var vm vmManifest
+	if err := json.Unmarshal(data, &vm); err != nil {
+		t.Fatal(err)
+	}
+	vm.Metadata.Name += "-rootdisk"
+	vm.Metadata.DeletionTimestamp = "2026-12-10T00:00:00Z"
+	data, err = json.Marshal(vm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	disk := filepath.Join(t.TempDir(), "disk.json")
+	if err := os.WriteFile(disk, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HARVESTER_TEST_EXISTING_PVC", disk)
+	c := load()
+	reused, err := reuseExistingVM(&c)
+	if err == nil || reused || !strings.Contains(err.Error(), "rootdisk is terminating") {
+		t.Fatalf("reuse did not reject the terminating root disk: %v", err)
+	}
+	if _, _, err := sshConnection(context.Background(), load()); err == nil || !strings.Contains(err.Error(), "rootdisk is terminating") {
+		t.Fatalf("SSH did not reject the terminating root disk: %v", err)
+	}
+}
