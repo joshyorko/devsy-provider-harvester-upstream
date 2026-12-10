@@ -147,3 +147,48 @@ func TestManagedSlotLockSerializesIdentityCreation(t *testing.T) {
 		}
 	}
 }
+
+func TestReviewManagedIdentityOptions(t *testing.T) {
+	for _, flags := range []string{`-o IdentityFile=example`, `-oIdentityFile=example`, `-o "identityfile example"`, `-o"IdentityFile example"`, `-iexample`, `-i example`} {
+		if err := validateSSHIdentityFlags(flags, true); err == nil || !strings.Contains(err.Error(), "own identity") {
+			t.Errorf("did not reject identity option %q: %v", flags, err)
+		}
+	}
+	if err := validateSSHIdentityFlags(`-o "ServerAliveInterval 30"`, true); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "a=b")
+	if err := os.WriteFile(path, []byte("not a key"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, flags := range []string{`-i"` + path + `"`, `-o "IdentityFile=` + path + `"`} {
+		if err := validateSSHIdentityFlags(flags, false); err != nil {
+			t.Errorf("did not preserve the manual path: %v", err)
+		}
+	}
+}
+
+func TestReviewSSHFlagLiteralQuotes(t *testing.T) {
+	got, err := splitSSHFlags(`-i folder/O'Neil/example -F "folder with spaces/O'Neil/has""quote"`)
+	want := []string{"-i", "folder/O'Neil/example", "-F", `folder with spaces/O'Neil/has"quote`}
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %q, %v; want %q", got, err, want)
+	}
+}
+
+func TestReviewExpiredContextDoesNotTakeFreeSlot(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "keys")
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	unlock, err := lockManagedSlot(ctx, root, "slot")
+	if unlock != nil {
+		unlock()
+		t.Fatal("canceled call acquired the free lock")
+	}
+	if err != context.Canceled {
+		t.Fatalf("got %v, want cancellation", err)
+	}
+	if _, err := os.Stat(root); !os.IsNotExist(err) {
+		t.Fatalf("canceled call changed the filesystem: %v", err)
+	}
+}
